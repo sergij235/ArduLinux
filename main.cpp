@@ -2,8 +2,13 @@
 #include <avr/interrupt.h>
 #include <stdint.h>
 #include <util/atomic.h>
+#include <string.h>
 
 volatile uint32_t ticks = 0;
+
+char input[32];
+uint8_t input_pos = 0;
+bool command_ready = false;
 
 ISR(TIMER0_COMPA_vect) {
     ticks = ticks + 1;
@@ -18,35 +23,166 @@ void timer_init() {
     sei();
 }
 
-void thread1(){
+void port_init(){
+    DDRB |= (1 << DDB5);    // output mode for port B5 - L
+    DDRD &= ~(1 << DDD2);   // D1 input
+    PORTD |= (1 << PORTD2); // pull-up
+}
+
+bool uart_available() {
+    return UCSR0A & (1 << RXC0);
+}
+
+bool gpio_read(){
+    return !(PIND & (1 << PIND2));
+}
+
+void uart_init() {
+    UBRR0H = 0;
+    UBRR0L = 103; // 9600 baud 16 MHz
+
+    UCSR0B = (1 << RXEN0) | (1 << TXEN0);
+    UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);
+}
+
+void B5HIGH(){
     PORTB |= (1 << PORTB5); // HIGH
 }
 
-void thread2(){
+void B5LOW(){
     PORTB &= ~(1 << PORTB5); // LOW
+}
+
+char uart_read() {
+    return UDR0;
+}
+
+void uart_write(char data) {
+    while (!(UCSR0A & (1 << UDRE0)));
+
+    UDR0 = data;
+}
+
+void uart_print(const char* str) {
+    while (*str) {
+        uart_write(*str++);
+    }
+}
+
+void uart_update() {
+    if (!uart_available() || command_ready)
+        return;
+
+    char c = uart_read();
+
+    if (c == '\r' || c == '\n') {
+        input[input_pos] = '\0';
+        command_ready = true;
+        uart_print("\r\n");
+        return;
+    }
+
+    if (c == 8 || c == 127) {
+        if (input_pos > 0) {
+            input_pos--;
+            uart_print("\b \b");
+        }
+        return;
+    }
+
+    if (input_pos < sizeof(input) - 1 && c >= 32 && c <= 126) {
+        input[input_pos++] = c;
+        uart_write(c);
+    }
+}
+
+void execute_command(char* cmd) {
+    char* argument = nullptr;
+    char* separator = strchr(cmd, ' ');
+
+    if (separator != nullptr) {
+        *separator = '\0';
+        argument = separator + 1;
+    }
+
+    if (strcmp(cmd, "help") == 0) {
+        uart_print("Commands:\r\n");
+        uart_print("help - command list\r\n");
+        uart_print("version - system version\r\n");
+        uart_print("led on/off - control LED\r\n");
+    }
+
+    else if (strcmp(cmd, "version") == 0) {
+        uart_print("ArduLinux v0.0\r\n");
+    }
+
+    else if (strcmp(cmd, "led") == 0) {
+        if (argument && strcmp(argument, "on") == 0) {
+            B5HIGH();
+            uart_print("LED ON\r\n");
+        }
+        else if (argument && strcmp(argument, "off") == 0) {
+            B5LOW();
+            uart_print("LED OFF\r\n");
+        }
+        else {
+            uart_print("Usage: led on/off\r\n");
+        }
+    }
+
+    else {
+        uart_print("Unknown command\r\n");
+    }
 }
 
 int main() {
     uint32_t last_switch = 0;
     bool state = false;
-    timer_init();
+    bool hi_printed = false;
 
-    DDRB |= (1 << DDB5);    // output mode for port B5
+    timer_init();
+    port_init();
+    uart_init();
+
+    uart_print("ArduLinux v0.1\r\n> ");
+
     while (1) {
+        uart_update();
+
+        if (command_ready) {
+            execute_command(input);
+
+            input_pos = 0;
+            command_ready = false;
+
+            uart_print("> ");
+        }
+
+        
         uint32_t now;
 
         ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
             now = ticks;
         }
+        if (gpio_read()){
+            state = true;
+            last_switch = now;
+            B5HIGH();
+            if(!hi_printed){
+                uart_print("hi\r\n");
+                hi_printed = true;
+            }
+        }
+        else{
+            hi_printed = false;
+        }
 
-        if (now - last_switch >= 500) {
+        /*if (now - last_switch >= 100) {
             last_switch = now;
             state = !state;
-            
-            if(state)
-                thread1();
-            else
-                thread2();
-        }
+        
+            if (state) B5HIGH();
+            else B5LOW();
+        }*/
     }
 }
